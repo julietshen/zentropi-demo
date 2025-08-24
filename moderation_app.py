@@ -32,8 +32,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Constants
-OLLAMA_API_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "gpt-oss:20b"  # ONLY use gpt-oss:20b
+ZENTROPI_API_URL = "https://api.zentropi.ai/v1/label"
+ZENTROPI_API_KEY = "zt_D19iaGZYFigppMWeO5PvHue9wsUh8U5T2bNpFNTVDMAPreM64jdMdcDmG69MyvJY"
+MODEL_NAME = "cope-latest"  # Zentropi.AI model
 DATASET_NAME = "withalim/bluesky-posts"
 
 # Sample posts removed per user request - using only HuggingFace dataset or live Jetstream data
@@ -150,29 +151,39 @@ def parse_model_response(response_text: str) -> Dict[str, str]:
     
     return result
 
-def check_ollama_status() -> tuple[bool, str, list]:
+def check_zentropi_status() -> tuple[bool, str, list]:
     """
-    Check if Ollama is running and list available models.
+    Check if Zentropi.AI API is accessible.
     
     Returns:
-        Tuple of (is_running, status_message, available_models)
+        Tuple of (is_accessible, status_message, available_models)
     """
     try:
-        response = requests.get("http://localhost:11434/api/tags", timeout=2)
+        headers = {
+            "Authorization": f"Bearer {ZENTROPI_API_KEY}",
+            "Content-Type": "application/json"
+        }
+        # Test with a simple request
+        test_payload = {
+            "content_text": "test",
+            "criteria_text": "Is this content appropriate?",
+            "model": MODEL_NAME
+        }
+        response = requests.post(ZENTROPI_API_URL, json=test_payload, headers=headers, timeout=10)
         if response.status_code == 200:
-            models = response.json().get("models", [])
-            model_names = [m.get("name", "") for m in models]
-            return True, "Ollama is running", model_names
+            return True, "Zentropi.AI is accessible", [MODEL_NAME]
+        elif response.status_code == 401:
+            return False, "Zentropi.AI API key unauthorized", []
         else:
-            return False, f"Ollama returned status {response.status_code}", []
+            return False, f"Zentropi.AI returned status {response.status_code}", []
     except requests.exceptions.ConnectionError:
-        return False, "Cannot connect to Ollama (not running?)", []
+        return False, "Cannot connect to Zentropi.AI (network issue?)", []
     except Exception as e:
-        return False, f"Error checking Ollama: {str(e)}", []
+        return False, f"Error checking Zentropi.AI: {str(e)}", []
 
 def moderate_post(text: str, post_uri: str = None) -> Dict[str, str]:
     """
-    Send post to GPT-OSS for moderation via Ollama API.
+    Send post to Zentropi.AI for moderation.
     
     Args:
         text: The post text to moderate
@@ -242,77 +253,93 @@ PROVIDE YOUR MODERATION DECISION NOW:
     try:
         logger.info(f"Moderating post: {text[:50]}...")
         
-        # First check if Ollama is running and model exists
-        is_running, status_msg, models = check_ollama_status()
-        if not is_running:
-            logger.error(f"Ollama check failed: {status_msg}")
+        # First check if Zentropi.AI is accessible
+        is_accessible, status_msg, models = check_zentropi_status()
+        if not is_accessible:
+            logger.error(f"Zentropi.AI check failed: {status_msg}")
             return {
                 "classification": "Error",
                 "violation_type": "N/A",
-                "rationale": f"Ollama not available: {status_msg}. Please start Ollama with 'ollama serve'",
+                "rationale": f"Zentropi.AI not available: {status_msg}",
                 "draft_response": "N/A"
             }
         
         # Log available models for debugging
         logger.info(f"Available models: {models}")
         
-        # Prepare request payload - ensure exact format
+        # Prepare request payload for Zentropi.AI
+        headers = {
+            "Authorization": f"Bearer {ZENTROPI_API_KEY}",
+            "Content-Type": "application/json"
+        }
+        
         payload = {
-            "model": MODEL_NAME,
-            "prompt": prompt,
-            "stream": False
+            "content_text": text,
+            "criteria_text": prompt,
+            "model": MODEL_NAME
         }
         
         # Log the request for debugging
-        logger.info(f"Sending request to {OLLAMA_API_URL} with model: {MODEL_NAME}")
+        logger.info(f"Sending request to {ZENTROPI_API_URL} with model: {MODEL_NAME}")
         
-        # Make API call to Ollama
+        # Make API call to Zentropi.AI
         response = requests.post(
-            OLLAMA_API_URL,
+            ZENTROPI_API_URL,
             json=payload,
-            timeout=60  # Increased timeout for larger model
+            headers=headers,
+            timeout=30
         )
         
         logger.info(f"Response status: {response.status_code}")
         
         if response.status_code == 200:
             response_data = response.json()
-            model_output = response_data.get("response", "")
+            label = response_data.get("label", "0")
+            confidence = response_data.get("confidence", 0.0)
+            
             logger.info("Successfully received moderation response")
-            logger.info(f"Model response preview: {model_output[:200]}...")
-            parsed_result = parse_model_response(model_output)
-            logger.info(f"Parsed classification: {parsed_result.get('classification')}")
-            return parsed_result
-        elif response.status_code == 404:
-            # Log more details about the 404
-            logger.error(f"404 Error. Response: {response.text}")
-            logger.error(f"Request URL: {OLLAMA_API_URL}")
-            logger.error(f"Model name: {MODEL_NAME}")
-            logger.error(f"Available models: {models}")
+            logger.info(f"Zentropi label: {label}, confidence: {confidence}")
             
-            # Check if model name format is issue
-            if "gpt-oss" in MODEL_NAME and "gpt-oss:20b" not in models:
-                # Try alternative formats
-                alt_names = ["gpt-oss:20b", "gpt-oss", "gpt-oss:latest"]
-                for alt_name in alt_names:
-                    if alt_name in models:
-                        logger.info(f"Found model under name: {alt_name}")
-                        return {
-                            "classification": "Error",
-                            "violation_type": "N/A",
-                            "rationale": f"Model name mismatch. Try using '{alt_name}' instead of '{MODEL_NAME}'",
-                            "draft_response": "N/A"
-                        }
+            # Convert Zentropi.AI label to our classification format
+            if label == "1":
+                classification = "Flagged"
+                violation_type = "Policy Violation"
+                rationale = f"Content flagged by AI with {confidence:.0%} confidence"
+                draft_response = "pls dont post this tyvm"
+            else:
+                classification = "Allowed"
+                violation_type = "N/A"
+                rationale = f"Content appears safe with {confidence:.0%} confidence"
+                draft_response = "N/A"
             
+            result = {
+                "classification": classification,
+                "violation_type": violation_type,
+                "rationale": rationale,
+                "draft_response": draft_response
+            }
+            
+            logger.info(f"Parsed classification: {result.get('classification')}")
+            return result
+        elif response.status_code == 401:
+            logger.error(f"401 Unauthorized. Response: {response.text}")
             return {
                 "classification": "Error",
                 "violation_type": "N/A",
-                "rationale": f"Model endpoint not found (404). Check model name format. Available: {', '.join(models[:3]) if models else 'none'}",
+                "rationale": "Unauthorized: Invalid API key or insufficient permissions",
+                "draft_response": "N/A"
+            }
+        elif response.status_code == 422:
+            logger.error(f"422 Validation Error. Response: {response.text}")
+            return {
+                "classification": "Error",
+                "violation_type": "N/A",
+                "rationale": f"Validation Error: {response.text}",
                 "draft_response": "N/A"
             }
         else:
             error_msg = response.text if response.text else f"Status {response.status_code}"
-            logger.error(f"Ollama API error: {error_msg}")
+            logger.error(f"Zentropi.AI API error: {error_msg}")
             return {
                 "classification": "Error",
                 "violation_type": "N/A",
@@ -321,19 +348,19 @@ PROVIDE YOUR MODERATION DECISION NOW:
             }
             
     except requests.exceptions.ConnectionError:
-        logger.error("Cannot connect to Ollama. Make sure Ollama is running locally.")
+        logger.error("Cannot connect to Zentropi.AI. Check your internet connection.")
         return {
             "classification": "Error",
             "violation_type": "N/A",
-            "rationale": "Cannot connect to Ollama. Please ensure Ollama is running at localhost:11434",
+            "rationale": "Cannot connect to Zentropi.AI. Please check your internet connection",
             "draft_response": "N/A"
         }
     except requests.exceptions.Timeout:
-        logger.error("Request to Ollama timed out")
+        logger.error("Request to Zentropi.AI timed out")
         return {
             "classification": "Error",
             "violation_type": "N/A",
-            "rationale": "Request timed out. The model may be loading or overloaded.",
+            "rationale": "Request timed out. The Zentropi.AI API may be overloaded.",
             "draft_response": "N/A"
         }
     except Exception as e:
@@ -677,54 +704,59 @@ def display_moderation_result(result: Dict[str, str], post_text: str = "", post_
                 st.session_state[f"show_feedback_{hash(post_text)}"] = False
                 st.rerun()
 
-def test_ollama_connection():
+def test_zentropi_connection():
     """
-    Test function to debug Ollama connection issues.
+    Test function to debug Zentropi.AI connection issues.
     """
-    st.header("🔍 Debugging Ollama Connection")
+    st.header("🔍 Debugging Zentropi.AI Connection")
     
-    # Test 1: Check if Ollama is running
-    st.write("**Test 1: Ollama Service**")
-    try:
-        response = requests.get("http://localhost:11434/", timeout=2)
-        st.success(f"✅ Ollama is responding (status: {response.status_code})")
-    except:
-        st.error("❌ Cannot connect to Ollama")
+    # Test 1: Check API accessibility
+    st.write("**Test 1: API Accessibility**")
+    is_accessible, status_msg, models = check_zentropi_status()
+    if is_accessible:
+        st.success(f"✅ {status_msg}")
+    else:
+        st.error(f"❌ {status_msg}")
     
-    # Test 2: List models
+    # Test 2: Available models
     st.write("**Test 2: Available Models**")
-    try:
-        response = requests.get("http://localhost:11434/api/tags", timeout=2)
-        if response.status_code == 200:
-            models = response.json().get("models", [])
-            for model in models:
-                st.code(model.get("name", "unknown"))
-    except Exception as e:
-        st.error(f"Error listing models: {e}")
+    if models:
+        for model in models:
+            st.code(model)
+    else:
+        st.info("No models available")
     
-    # Test 3: Try a simple generation
-    st.write("**Test 3: Test Generation**")
+    # Test 3: Try a simple labeling request
+    st.write("**Test 3: Test Labeling**")
+    
+    headers = {
+        "Authorization": f"Bearer {ZENTROPI_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    
     test_payload = {
-        "model": MODEL_NAME,
-        "prompt": "Say 'test successful' and nothing else.",
-        "stream": False
+        "content_text": "This is a test message",
+        "criteria_text": "Is this content appropriate?",
+        "model": MODEL_NAME
     }
     
     try:
         response = requests.post(
-            "http://localhost:11434/api/generate",
+            ZENTROPI_API_URL,
             json=test_payload,
+            headers=headers,
             timeout=30
         )
         st.write(f"Response status: {response.status_code}")
         if response.status_code == 200:
-            st.success("✅ Generation endpoint works!")
-            st.code(response.json().get("response", "No response"))
+            st.success("✅ Labeling endpoint works!")
+            result = response.json()
+            st.code(f"Label: {result.get('label', 'N/A')}, Confidence: {result.get('confidence', 0):.2f}")
         else:
             st.error(f"❌ Error: {response.status_code}")
             st.code(response.text)
     except Exception as e:
-        st.error(f"Error testing generation: {e}")
+        st.error(f"Error testing labeling: {e}")
 
 def main():
     """
@@ -732,14 +764,14 @@ def main():
     """
     # Page configuration
     st.set_page_config(
-        page_title="ATProto NYC Hack Day Demo",
+        page_title="ATProto NYC Hack Day Demo - Zentropi.AI",
         page_icon="🛡️",
         layout="wide"
     )
     
     # Header
-    st.title("🛡️ ATProto NYC Hack Day Demo")
-    st.markdown("*Generalizable classification using GPT-OSS with live AT Protocol data*")
+    st.title("🛡️ ATProto NYC Hack Day Demo - Zentropi.AI")
+    st.markdown("*Generalizable classification using Zentropi.AI with live AT Protocol data*")
     
     # Sidebar with instructions
     with st.sidebar:
@@ -759,8 +791,8 @@ def main():
         - ⚠️ **Needs Review**: Borderline case
         
         **Prerequisites:**
-        - Ollama running locally
-        - Model: `gpt-oss:20b`
+        - Zentropi.AI API access
+        - Model: `cope-latest`
         
         **Based on Bluesky Community Guidelines**
         """)
@@ -769,21 +801,17 @@ def main():
         
         # System status
         st.header("🔧 System Status")
-        is_running, status_msg, available_models = check_ollama_status()
+        is_accessible, status_msg, available_models = check_zentropi_status()
         
-        if is_running:
+        if is_accessible:
             st.success(f"✅ {status_msg}")
             if available_models:
                 st.info(f"**Available models:** {', '.join(available_models[:3])}")
-                if MODEL_NAME not in available_models:
-                    st.warning(f"⚠️ Model '{MODEL_NAME}' not installed")
-                    st.code(f"ollama pull {MODEL_NAME}", language="bash")
             else:
-                st.warning("No models installed")
+                st.warning("No models available")
         else:
             st.error(f"❌ {status_msg}")
-            st.code("ollama serve", language="bash")
-            st.info("Start Ollama first!")
+            st.info("Check your API key and internet connection!")
     
     # Main content area
     # Add guidelines management tab
@@ -1109,7 +1137,7 @@ Flag content containing:
             st.rerun()
         
         if debug_button:
-            test_ollama_connection()
+            test_zentropi_connection()
     
         # Jetstream button handlers
         if live_stream_button:
@@ -1321,7 +1349,7 @@ Flag content containing:
     st.divider()
     st.markdown("""
     ---
-    *Built with Streamlit, Ollama, and GPT-OSS | Based on Bluesky Community Guidelines*
+    *Built with Streamlit and Zentropi.AI | Based on Bluesky Community Guidelines*
     
     **Note:** This is a demonstration system. Production moderation systems require additional safeguards, 
     human review processes, and compliance with applicable regulations.
